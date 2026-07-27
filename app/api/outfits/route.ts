@@ -1,19 +1,126 @@
-import { desc, eq, inArray } from "drizzle-orm";
-import { getDb } from "../../../db";
-import { ensureSchema } from "../../../db/ensure-schema";
-import { clothes, outfitClothes, outfits } from "../../../db/schema";
+import {
+  nextId,
+  readClothes,
+  readOutfits,
+  removeUpload,
+  updateDatabase,
+  type Outfit,
+} from "../../../lib/json-db";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
 export async function GET() {
-  await ensureSchema(); const db = getDb(); const outfitRows = await db.select().from(outfits).orderBy(desc(outfits.createdAt));
-  const links = outfitRows.length ? await db.select().from(outfitClothes).where(inArray(outfitClothes.outfitId, outfitRows.map((row) => row.id))) : [];
-  const clothingRows = await db.select().from(clothes); const map = new Map(clothingRows.map((item) => [item.id, item]));
-  return Response.json({ outfits: outfitRows.map((outfit) => ({ ...outfit, clothes: links.filter((link) => link.outfitId === outfit.id).map((link) => map.get(link.clothingId)).filter(Boolean) })) });
+  const [outfits, clothes] = await Promise.all([readOutfits(), readClothes()]);
+  const clothesById = new Map(clothes.map((item) => [item.id, item]));
+  outfits.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return Response.json({
+    outfits: outfits.map((outfit) => ({
+      ...outfit,
+      clothes: outfit.clothingIds
+        .map((clothingId) => clothesById.get(clothingId))
+        .filter(Boolean),
+    })),
+  });
 }
+
 export async function POST(request: Request) {
-  await ensureSchema(); const body = (await request.json()) as { description?: string; imageKey?: string; clothingIds?: number[] };
-  if (!body.imageKey) return Response.json({ error: "Een outfitfoto is verplicht." }, { status: 400 });
-  const db = getDb(); const [outfit] = await db.insert(outfits).values({ description: body.description?.trim() ?? "", imageKey: body.imageKey, createdAt: new Date().toISOString() }).returning();
-  const ids = [...new Set(body.clothingIds ?? [])]; if (ids.length) await db.insert(outfitClothes).values(ids.map((clothingId) => ({ outfitId: outfit.id, clothingId })));
+  const body = (await request.json()) as {
+    userId?: number;
+    description?: string;
+    imageKeys?: string[];
+    clothingIds?: number[];
+  };
+  const imageKeys = [...new Set(body.imageKeys ?? [])].filter(Boolean);
+  if (!body.userId || !imageKeys.length) {
+    return Response.json(
+      { error: "Gebruiker en minstens één outfitfoto zijn verplicht." },
+      { status: 400 },
+    );
+  }
+  const outfit = await updateDatabase(({ users, clothes, outfits }) => {
+    if (!users.some((user) => user.id === body.userId)) return null;
+    const validIds = new Set(
+      clothes
+        .filter((item) => item.userId === body.userId)
+        .map((item) => item.id),
+    );
+    const created: Outfit = {
+      id: nextId(outfits),
+      userId: body.userId!,
+      description: body.description?.trim() ?? "",
+      imageKeys,
+      clothingIds: [...new Set(body.clothingIds ?? [])].filter((id) => validIds.has(id)),
+      createdAt: new Date().toISOString(),
+    };
+    outfits.push(created);
+    return created;
+  });
+  if (!outfit) {
+    return Response.json({ error: "Gebruiker niet gevonden." }, { status: 404 });
+  }
   return Response.json({ outfit }, { status: 201 });
 }
-export async function DELETE(request: Request) { await ensureSchema(); const id = Number(new URL(request.url).searchParams.get("id")); if (!id) return Response.json({ error: "Ongeldige outfit." }, { status: 400 }); const db = getDb(); await db.delete(outfitClothes).where(eq(outfitClothes.outfitId, id)); await db.delete(outfits).where(eq(outfits.id, id)); return Response.json({ ok: true }); }
+
+export async function PATCH(request: Request) {
+  const body = (await request.json()) as {
+    id?: number;
+    description?: string;
+    imageKeys?: string[];
+    clothingIds?: number[];
+  };
+  if (!body.id) {
+    return Response.json({ error: "Ongeldige outfit." }, { status: 400 });
+  }
+  if (body.imageKeys && !body.imageKeys.length) {
+    return Response.json(
+      { error: "Minstens één outfitfoto is verplicht." },
+      { status: 400 },
+    );
+  }
+  const result = await updateDatabase(({ clothes, outfits }) => {
+    const existing = outfits.find((entry) => entry.id === body.id);
+    if (!existing) return null;
+    const removedImageKeys = body.imageKeys
+      ? existing.imageKeys.filter((key) => !body.imageKeys!.includes(key))
+      : [];
+    if (typeof body.description === "string") {
+      existing.description = body.description.trim();
+    }
+    if (body.imageKeys) existing.imageKeys = [...new Set(body.imageKeys)];
+    if (body.clothingIds) {
+      const validIds = new Set(
+        clothes
+          .filter((item) => item.userId === existing.userId)
+          .map((item) => item.id),
+      );
+      existing.clothingIds = [...new Set(body.clothingIds)].filter((id) =>
+        validIds.has(id),
+      );
+    }
+    return { outfit: existing, removedImageKeys };
+  });
+  if (!result) {
+    return Response.json({ error: "Outfit niet gevonden." }, { status: 404 });
+  }
+  await Promise.all(result.removedImageKeys.map(removeUpload));
+  return Response.json({ outfit: result.outfit });
+}
+
+export async function DELETE(request: Request) {
+  const id = Number(new URL(request.url).searchParams.get("id"));
+  if (!id) {
+    return Response.json({ error: "Ongeldige outfit." }, { status: 400 });
+  }
+  const imageKeys = await updateDatabase(({ outfits }) => {
+    const index = outfits.findIndex((entry) => entry.id === id);
+    if (index < 0) return null;
+    return outfits.splice(index, 1)[0].imageKeys;
+  });
+  if (!imageKeys) {
+    return Response.json({ error: "Outfit niet gevonden." }, { status: 404 });
+  }
+  await Promise.all(imageKeys.map(removeUpload));
+  return Response.json({ ok: true });
+}
 

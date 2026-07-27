@@ -24,12 +24,12 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
-RUN mkdir -p /app/config/uploads \
-  && chown -R nextjs:nodejs /app/config
+RUN mkdir -p /config/uploads \
+  && chown -R nextjs:nodejs /config
 
 USER nextjs
 EXPOSE 4000
-VOLUME ["/app/config"]
+VOLUME ["/config"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:4000/ > /dev/null || exit 1
